@@ -47,19 +47,28 @@ jobs:
             example: "examples/tasmota"
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7.1.0
         with:
-          python-version: "3.14"
+          python-version: "3.15"
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.0
         with:
           version: "latest"
           enable-cache: false
+      - name: Cache PIO toolchains and Arduino framework
+        uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.platformio/packages/toolchain-*
+            ~/.platformio/packages/framework-arduinoespressif32
+          key: pio-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('platform.json') }}-${{ matrix.example }}
+          restore-keys: |
+            pio-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('platform.json') }}-
       - name: Install dependencies
         run: |
-          uv pip install --system pioarduino==6.2.0.post1
+          uv pip install --system pioarduino
           pio pkg install --global --platform file://.
       - name: git clone Tasmota and add to examples
         if: "matrix.example == 'examples/tasmota'"
