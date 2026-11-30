@@ -39,7 +39,7 @@
       "type": "framework",
       "optional": true,
       "owner": "tasmota",
-      "version": "https://github.com/tasmota/esp-idf/releases/download/v6.1.1-gcc153/esp-idf-v6.1.1.tar.xz"
+      "version": "https://github.com/tasmota/esp-idf/releases/download/v6.1.1.20261129/esp-idf-v6.1.1.tar.xz"
     },
     "toolchain-xtensa-esp-elf": {
       "type": "toolchain",
