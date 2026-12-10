@@ -26,7 +26,6 @@ import hashlib
 import os
 import shutil
 import sys
-import threading
 from contextlib import suppress
 from os.path import join, exists, isabs, splitdrive, commonpath, relpath
 from pathlib import Path
@@ -37,18 +36,13 @@ from platformio import fs
 from platformio.package.manager.tool import ToolPackageManager
 from platformio.compat import IS_WINDOWS
 
-from component_manager import board_memory_fingerprint
+from component_manager import board_memory_fingerprint, custom_component_add_fingerprint
 
 # Constants for better performance
 UNICORE_FLAGS = {
     "CORE32SOLO1",
     "CONFIG_FREERTOS_UNICORE=y"
 }
-
-# Thread-safe lock for one-time warning message
-_WARN_LOCK = threading.Lock()
-_LONG_PATH_WARNING_SHOWN = False
-
 
 # Cache class for frequently used paths
 class PathCache:
@@ -73,40 +67,6 @@ class PathCache:
                 str(Path(self.framework_dir) / "tools" / "esp32-arduino-libs" / self.chip_variant / "include")
             )
         return self._sdk_dir
-
-
-def check_and_warn_long_path_support():
-    """Checks Windows long path support and issues warning if disabled"""
-    global _LONG_PATH_WARNING_SHOWN
-    with _WARN_LOCK:
-        if not IS_WINDOWS or _LONG_PATH_WARNING_SHOWN:
-            return
-        try:
-            import winreg
-            key = winreg.OpenKey(
-                winreg.HKEY_LOCAL_MACHINE,
-                r"SYSTEM\CurrentControlSet\Control\FileSystem"
-            )
-            value, _ = winreg.QueryValueEx(key, "LongPathsEnabled")
-            winreg.CloseKey(key)
-            if value != 1:
-                print("*** WARNING: Windows Long Path Support is disabled ***")
-                print("*** Enable it for better performance: ***")
-                print("*** 1. Run as Administrator: gpedit.msc ***")
-                print("*** 2. Navigate to: Computer Configuration > "
-                      "Administrative Templates > System > Filesystem ***")
-                print("*** 3. Enable 'Enable Win32 long paths' ***")
-                print("*** OR run PowerShell as Admin: ***")
-                print("*** New-ItemProperty -Path "
-                      "'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem' "
-                      "-Name 'LongPathsEnabled' -Value 1 -PropertyType DWORD "
-                      "-Force ***")
-                print("*** Restart required after enabling ***")
-        except Exception:
-            print("*** WARNING: Could not check Long Path Support status ***")
-            print("*** Consider enabling Windows Long Path Support for "
-                  "better performance ***")
-        _LONG_PATH_WARNING_SHOWN = True
 
 
 # Secure deletion functions
@@ -261,6 +221,10 @@ if config.has_option(current_env_section, "lib_ignore"):
 if config.has_option(current_env_section, "custom_component_remove"):
     flag_custom_component_remove = True
 
+# Custom Component add check
+if config.has_option(current_env_section, "custom_component_add"):
+    flag_custom_component_add = True
+
 # Custom SDKConfig check
 if config.has_option(current_env_section, "custom_sdkconfig"):
     entry_custom_sdkconfig = env.GetProjectOption("custom_sdkconfig")
@@ -319,7 +283,7 @@ def has_picolibc_config():
 
 
 # Esp32 settings for solo1 and PSRAM
-if flag_custom_sdkconfig:
+if flag_custom_sdkconfig or flag_custom_component_add:
     if not env.get('BUILD_UNFLAGS'):  # Initialize if not set
         env['BUILD_UNFLAGS'] = []
 
@@ -361,7 +325,7 @@ def matching_custom_sdkconfig():
     if not exists(last_sdkconfig_path):
         return False, cust_sdk_is_present
 
-    if not flag_custom_sdkconfig:
+    if not (flag_custom_sdkconfig or flag_custom_component_add):
         return False, cust_sdk_is_present
 
     try:
@@ -371,7 +335,8 @@ def matching_custom_sdkconfig():
                 cust_sdk_is_present = True
                 custom_options = entry_custom_sdkconfig
                 expected_hash = get_MD5_hash(custom_options.strip() + mcu
-                                             + board_memory_fingerprint(env, board))
+                                             + board_memory_fingerprint(env, board)
+                                             + custom_component_add_fingerprint(env))
                 if line.split("__")[1].strip() == expected_hash:
                     return True, cust_sdk_is_present
     except (IOError, IndexError):
@@ -381,11 +346,12 @@ def matching_custom_sdkconfig():
 
 
 def check_reinstall_frwrk():
-    if not flag_custom_sdkconfig and flag_any_custom_sdkconfig:
+    flag_hybrid_compile = flag_custom_sdkconfig or flag_custom_component_add
+    if not flag_hybrid_compile and flag_any_custom_sdkconfig:
         # case custom sdkconfig exists and an env without "custom_sdkconfig"
         return True
 
-    if flag_custom_sdkconfig:
+    if flag_hybrid_compile:
         matching_sdkconfig, _ = matching_custom_sdkconfig()
         if not matching_sdkconfig:
             # check if current custom sdkconfig is different from existing
@@ -429,6 +395,9 @@ current_env_frameworks = get_frameworks_in_current_env()
 if "arduino" in current_env_frameworks and "espidf" in current_env_frameworks:
     # Arduino as component is set, switch off Hybrid compile
     flag_custom_sdkconfig = False
+    flag_custom_component_add = False
+
+flag_hybrid_compile = flag_custom_sdkconfig or flag_custom_component_add
 
 # Framework reinstallation if required
 if check_reinstall_frwrk():
@@ -441,14 +410,14 @@ if check_reinstall_frwrk():
             "framework-arduinoespressif32")).split("uri=", 1)[1][:-1]
         pm.install(arduino_frmwrk_url)
 
-        if flag_custom_sdkconfig:
+        if flag_hybrid_compile:
             call_compile_libs()
             flag_custom_sdkconfig = False
     else:
         print("Framework cleanup failed - installation aborted")
         sys.exit(1)
 
-if flag_custom_sdkconfig and not flag_any_custom_sdkconfig:
+if flag_hybrid_compile and not flag_any_custom_sdkconfig:
     call_compile_libs()
 
 # Arduino framework configuration and build logic
@@ -471,6 +440,10 @@ if ("arduino" in pioframework and "espidf" not in pioframework and
     component_manager = ComponentManager(env)
     component_manager.handle_component_settings()
 
+    # Handle custom_component_add include paths and libs persistently in pioarduino-build.py
+    if flag_custom_component_add:
+        component_manager.apply_custom_component_add()
+
     # Create backup once if any build script patches are needed
     needs_build_script_patch = has_picolibc_config()
     if needs_build_script_patch:
@@ -480,26 +453,11 @@ if ("arduino" in pioframework and "espidf" not in pioframework and
     if has_picolibc_config():
         component_manager.apply_picolibc_flags()
 
-    silent_action = env.Action(component_manager.restore_pioarduino_build_py)
-    # silence scons command output
-    silent_action.strfunction = lambda target, source, env: ''
-    env.AddPostAction("checkprogsize", silent_action)
-
-    if IS_WINDOWS and not IS_INTEGRATION_DUMP:
-        from SCons.Platform import TempFileMunge
-
-        check_and_warn_long_path_support()
-
-        # TempFileMunge for *COM-variables - set before SCons script
-        # env.Append in MCU-Script does not overwrite the wrapper
-        env["TEMPFILE"]       = TempFileMunge
-        env["TEMPFILEPREFIX"] = "@"
-        env["TEMPFILESUFFIX"] = ".rsp"
-        env["MAXLINELENGTH"]  = 4096  # increase the conservative default value of 2048
-
-        for _var in ["CCCOM", "CXXCOM", "ASCOM", "ASPPCOM", "LINKCOM"]:
-            if _var in env and "TEMPFILE" not in str(env[_var]):
-                env[_var] = "${TEMPFILE('%s')}" % env[_var]
+    if needs_build_script_patch or flag_lib_ignore:
+        silent_action = env.Action(component_manager.restore_pioarduino_build_py)
+        # silence scons command output
+        silent_action.strfunction = lambda target, source, env: ''
+        env.AddPostAction("checkprogsize", silent_action)
 
 
     build_script_path = str(Path(FRAMEWORK_DIR) / "tools" / "pioarduino-build.py")

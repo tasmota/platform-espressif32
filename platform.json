@@ -33,13 +33,13 @@
       "type": "framework",
       "optional": true,
       "owner": "tasmota",
-      "version": "https://github.com/Jason2866/esp32-arduino-lib-builder/releases/download/1911-1303-6.1_gcc153/framework-arduinoespressif32-release_v6.1_gcc153-18e31b96.tar.xz"
+      "version": "https://github.com/Jason2866/esp32-arduino-lib-builder/releases/download/3011-1751-6.1/framework-arduinoespressif32-release_v6.1-737b9449.tar.xz"
     },
     "framework-espidf": {
       "type": "framework",
       "optional": true,
       "owner": "tasmota",
-      "version": "https://github.com/tasmota/esp-idf/releases/download/v6.1.1-gcc153/esp-idf-v6.1.1.tar.xz"
+      "version": "https://github.com/tasmota/esp-idf/releases/download/v6.1.1.20261129/esp-idf-v6.1.1.tar.xz"
     },
     "toolchain-xtensa-esp-elf": {
       "type": "toolchain",
@@ -80,8 +80,8 @@
       "type": "uploader",
       "optional": true,
       "owner": "pioarduino",
-      "package-version": "5.6.0",
-      "version": "https://github.com/pioarduino/registry/releases/download/0.0.1/esptoolpy-v5.6.0.zip"
+      "package-version": "5.7.0",
+      "version": "https://github.com/pioarduino/registry/releases/download/0.0.1/esptoolpy-v5.7.0.zip"
     },
     "tool-esp_install": {
       "type": "tool",
