@@ -68,7 +68,7 @@ jobs:
             pio-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('platform.json') }}-
       - name: Install dependencies
         run: |
-          uv pip install --system pioarduino
+          uv pip install --system pioarduino==6.2.0.post1
           pio pkg install --global --platform file://.
       - name: git clone Tasmota and add to examples
         if: "matrix.example == 'examples/tasmota'"
