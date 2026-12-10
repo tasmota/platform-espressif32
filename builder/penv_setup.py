@@ -55,6 +55,7 @@ python_deps = {
     "zopfli": ">=0.2.2",
     "intelhex": ">=2.3.0",
     "rich": ">=14.0.0",
+    "colorama": ">=0.4.6",
     # update Windows ARM64 cryptography when there is a wheel again in actual version
     "cryptography": ">=46.0.7,<47.0.0" if not WINDOWS_ARM64 else "==46.0.3",
     "certifi": ">=2025.8.3",
