@@ -114,6 +114,11 @@ flag_custom_sdkonfig = False
 flag_custom_component_add = False
 flag_custom_component_remove = False
 
+# Raw `build_flags` from platformio.ini. In HybridCompile mode these are
+# stripped from the per-component build envs so they don't leak into the
+# ESP-IDF compile run.
+hybrid_compile_build_flags = None
+
 IDF_ENV_VERSION = "1.0.0"
 _framework_pkg_dir = platform.get_package_dir("framework-espidf")
 if not _framework_pkg_dir or not os.path.isdir(_framework_pkg_dir):
@@ -285,6 +290,7 @@ def copy_idf_component_archives(lib_src, lib_dst, build_script=None):
 
     link_names = read_link_library_names(build_script)
     used_names = set()
+    component_archives = {}
     for folder in sorted(lib_src.iterdir()):
         if not folder.is_dir():
             continue
@@ -325,6 +331,8 @@ def copy_idf_component_archives(lib_src, lib_dst, build_script=None):
                 link_name = resolve_link_library_name(base_name, link_names, used_names)
                 used_names.add(link_name)
                 shutil.copyfile(src_path, lib_dst / f"{prefix}{link_name}.a")
+                component_archives.setdefault(folder.name, []).append(link_name)
+    return component_archives
 
 
 def get_requested_cli_targets():
@@ -451,6 +459,8 @@ if config.has_option("env:"+env["PIOENV"], "custom_component_remove"):
 if config.has_option("env:"+env["PIOENV"], "custom_sdkconfig"):
     flag_custom_sdkonfig = True
 if "espidf.custom_sdkconfig" in board:
+    flag_custom_sdkonfig = True
+if flag_custom_component_add:
     flag_custom_sdkonfig = True
 
 # Disable HybridCompile for espidf and arduino, espidf projects
@@ -959,52 +969,56 @@ def HandleArduinoIDFsettings(env):
         
         # Generate checksum for validation (maintains original logic)
         checksum = get_MD5_hash(checksum_source.strip() + mcu
-                                + board_memory_fingerprint(env, board))
+                                + board_memory_fingerprint(env, board)
+                                + _component_manager.custom_component_add_fingerprint(env))
         
-        with open(sdkconfig_src, 'r', encoding='utf-8') as src, open(sdkconfig_dst, 'w', encoding='utf-8') as dst:
-            # Write checksum header (critical for compilation decision logic)
-            dst.write(f"# TASMOTA__{checksum}\n")
-            
-            # Process each line from source sdkconfig
-            src_lines = src.readlines()
-            
-            for line in src_lines:
-                flag_name = extract_flag_name(line)
-                
-                if flag_name is None:
-                    dst.write(line)
+        cleaned_flags = [flag.replace("'", "") for flag in idf_config_flags]
+        custom_names = set()
+        retained_flags = []
+        for flag in reversed(cleaned_flags):
+            flag_name = extract_flag_name(flag)
+            if flag_name is not None:
+                if flag_name in custom_names:
                     continue
-                
-                # Check if we have a custom replacement for this flag
-                # Search from the end so that later entries (user overrides) win
-                flag_replaced = False
-                last_match_idx = None
-                for idx in range(len(idf_config_flags) - 1, -1, -1):
-                    custom_flag_name = extract_flag_name(idf_config_flags[idx].replace("'", ""))
-                    if flag_name == custom_flag_name:
-                        if last_match_idx is None:
-                            last_match_idx = idx
-                        else:
-                            # Remove earlier duplicate (lower priority)
-                            idf_config_flags.pop(idx)
-                            if last_match_idx > idx:
-                                last_match_idx -= 1
-                
-                if last_match_idx is not None:
-                    custom_flag = idf_config_flags.pop(last_match_idx)
-                    cleaned_flag = custom_flag.replace("'", "")
-                    dst.write(cleaned_flag + "\n")
-                    print(f"Replace: {line.strip()} with: {cleaned_flag}")
-                    flag_replaced = True
-                
-                if not flag_replaced:
+                custom_names.add(flag_name)
+            retained_flags.append(flag)
+        cleaned_flags = list(reversed(retained_flags))
+
+        with open(sdkconfig_src, 'r', encoding='utf-8') as src, open(sdkconfig_dst, 'w', encoding='utf-8') as dst:
+            dst.write(f"# TASMOTA__{checksum}\n")
+            pending_default = []
+            last_line = "\n"
+            for line in src:
+                flag_name = extract_flag_name(line)
+                if line.strip() == "# default:":
+                    pending_default.append(line)
+                    continue
+                if pending_default and flag_name is None and line.strip() not in (
+                    "# Deprecated options for backward compatibility",
+                    "# End of deprecated options",
+                ):
+                    pending_default.append(line)
+                    continue
+                if pending_default:
+                    for pending_line in pending_default:
+                        if flag_name not in custom_names or pending_line.strip() != "# default:":
+                            dst.write(pending_line)
+                            last_line = pending_line
+                    pending_default = []
+                if flag_name not in custom_names:
                     dst.write(line)
-            
-            # Add any remaining new flags
-            for remaining_flag in idf_config_flags:
-                cleaned_flag = remaining_flag.replace("'", "")
-                print(f"Add: {cleaned_flag}")
-                dst.write(cleaned_flag + "\n")
+                    last_line = line
+            for pending_line in pending_default:
+                if not custom_names or pending_line.strip() != "# default:":
+                    dst.write(pending_line)
+                    last_line = pending_line
+            if not last_line.endswith("\n"):
+                dst.write("\n")
+            for flag in cleaned_flags:
+                if flag.strip() == "# default:":
+                    continue
+                print(f"Add: {flag}")
+                dst.write(flag + "\n")
 
     
     # Main execution logic
@@ -1015,7 +1029,7 @@ def HandleArduinoIDFsettings(env):
     
     has_board_config = has_board_specific_config()
     
-    if not has_custom_config and not has_board_config:
+    if not has_custom_config and not has_board_config and not flag_custom_component_add:
         return
     
     if has_board_config and not has_custom_config:
@@ -1084,6 +1098,7 @@ if flag_custom_sdkonfig == True and "arduino" in env.subst("$PIOFRAMEWORK") and 
     if not bool(os.path.exists(str(Path(PROJECT_DIR) / ".dummy"))):
         shutil.copytree(LIB_SOURCE, str(Path(PROJECT_DIR) / ".dummy"))
     PROJECT_SRC_DIR = str(Path(PROJECT_DIR) / ".dummy")
+    hybrid_compile_build_flags = env.get("BUILD_FLAGS")
     env.Replace(
         PROJECT_SRC_DIR=PROJECT_SRC_DIR,
         BUILD_FLAGS="",
@@ -1428,6 +1443,28 @@ def filter_args(args, allowed, ignore=None):
     return result
 
 
+def _group_paired_flags(tokens):
+    """Group two-token flags (e.g. '-include', 'foo.h') into tuples so sorting preserves pairs."""
+    paired = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = tokens[i]
+        if (
+            tok.startswith("-")
+            and not tok.startswith("-D")
+            and i + 1 < n
+            and not tokens[i + 1].startswith("-")
+            and not tokens[i + 1].startswith("@")
+        ):
+            paired.append((tok, tokens[i + 1]))
+            i += 2
+        else:
+            paired.append(tok)
+            i += 1
+    return paired
+
+
 def get_app_flags(app_config, default_config):
     def _extract_flags(config):
         import shlex
@@ -1464,11 +1501,19 @@ def get_app_flags(app_config, default_config):
     app_flags = _extract_flags(app_config)
     default_flags = _extract_flags(default_config)
 
-    # Flags are sorted because CMake randomly populates build flags in code model
+    def _sort_flags(flag_list):
+        return sorted(
+            _group_paired_flags(flag_list),
+            key=lambda x: x[0] if isinstance(x, tuple) else x,
+        )
+
+    # Prefer default_flags (__pio_env) for the global env so component-specific
+    # interface flags on main (e.g. -include from esp_hosted) do not leak globally.
+    # Flags are sorted because CMake randomly populates build flags in code model.
     return {
-        "ASPPFLAGS": sorted(app_flags.get("ASM", default_flags.get("ASM"))),
-        "CFLAGS": sorted(app_flags.get("C", default_flags.get("C"))),
-        "CXXFLAGS": sorted(app_flags.get("CXX", default_flags.get("CXX"))),
+        "ASPPFLAGS": _sort_flags(default_flags.get("ASM") or app_flags.get("ASM", [])),
+        "CFLAGS": _sort_flags(default_flags.get("C") or app_flags.get("C", [])),
+        "CXXFLAGS": _sort_flags(default_flags.get("CXX") or app_flags.get("CXX", [])),
     }
 
 
@@ -1930,8 +1975,13 @@ def prepare_build_envs(config, default_env, debug_allowed=True):
         defines = extract_defines(cg)
         compile_commands = cg.get("compileCommandFragments", [])
         build_env = default_env.Clone()
+        if hybrid_compile_build_flags:
+            build_env.ProcessUnFlags(hybrid_compile_build_flags)
         build_env.SetOption("implicit_cache", 1)
-        for cc in compile_commands:
+        cc_idx = 0
+        while cc_idx < len(compile_commands):
+            cc = compile_commands[cc_idx]
+            cc_idx += 1
             raw_fragment = cc.get("fragment", "")
             # Handle GCC response files (@file) introduced in IDF 5.5.3+
             # Read the file contents and add flags individually instead of
@@ -1954,15 +2004,39 @@ def prepare_build_envs(config, default_env, debug_allowed=True):
                 # -mlongcalls is harmless but wasteful)
                 continue
             build_flags = raw_fragment.strip("\" ")
+            if (
+                build_flags.startswith("-")
+                and not build_flags.startswith("-D")
+                and cc_idx < len(compile_commands)
+            ):
+                next_frag = compile_commands[cc_idx].get("fragment", "").strip("\" ")
+                if next_frag and not next_frag.startswith("-") and not next_frag.startswith("@"):
+                    build_flags = "%s %s" % (build_flags, next_frag)
+                    cc_idx += 1
             if not build_flags.startswith("-D"):
                 if build_flags.startswith("-include") and ".." in build_flags:
                     source_index = cg.get("sourceIndexes")[0]
                     build_flags = _fix_component_relative_include(
                         config, build_flags, source_index)
-                parsed_flags = parse_flag_extended(build_env, build_flags)
-                build_env.AppendUnique(**parsed_flags)
-                if cg.get("language", "") == "ASM":
-                    build_env.AppendUnique(ASPPFLAGS=parsed_flags.get("CCFLAGS", []))
+                if build_flags.startswith("-include "):
+                    header = build_flags[len("-include "):].strip("\" ")
+                    include_pair = ("-include", header)
+                    cg_lang = cg.get("language", "")
+                    if cg_lang == "ASM":
+                        if include_pair not in build_env.get("ASPPFLAGS", []):
+                            build_env.AppendUnique(ASPPFLAGS=[include_pair])
+                    else:
+                        lang_var = "CFLAGS" if cg_lang == "C" else ("CXXFLAGS" if cg_lang == "CXX" else None)
+                        already_present = include_pair in build_env.get("CCFLAGS", []) or (
+                            lang_var is not None and include_pair in build_env.get(lang_var, [])
+                        )
+                        if not already_present:
+                            build_env.AppendUnique(CCFLAGS=[include_pair])
+                else:
+                    parsed_flags = parse_flag_extended(build_env, build_flags)
+                    build_env.AppendUnique(**parsed_flags)
+                    if cg.get("language", "") == "ASM":
+                        build_env.AppendUnique(ASPPFLAGS=parsed_flags.get("CCFLAGS", []))
         build_env.AppendUnique(CPPDEFINES=defines, CPPPATH=includes)
         if sys_includes:
             build_env.Append(CCFLAGS=[("-isystem", inc) for inc in sys_includes])
@@ -2286,6 +2360,7 @@ def build_bootloader(sdk_config):
                     bootloader_config_dir,
                     ld_src_dir,       # parent ld/ dir: needed for bootloader.sections.common.ld
                     ld_chip_dir,      # chip-specific dir: needed for any local includes
+                    str(Path(FRAMEWORK_DIR) / "components" / "esp_system" / "ld"),
                 ],
             )
             env.Depends(
@@ -2547,14 +2622,20 @@ def preprocess_linker_script(source_script, target_script, extra_include_dirs=No
             env.VerboseAction(" ".join(cmd), "Generating LD script $TARGET"),
         )
 
+    cflags_parts = []
+    if framework_version_list[:2] >= [6, 2]:
+        # IDF 6.2+ moved -C out of linker_script_preprocessor.cmake into caller CFLAGS
+        cflags_parts.append("-C")
+    cflags_parts.extend(
+        '-I\\"%s\\"' % fs.to_unix_path(inc) for inc in extra_include_dirs
+    )
+
     cmd = [
         CMAKE_DIR,
         "-DCC=%s" % os.path.join(TOOLCHAIN_DIR, "bin", "$CC"),
         "-DSOURCE=$SOURCE",
         "-DTARGET=$TARGET",
-        '"-DCFLAGS=%s"' % " ".join(
-            '-I\\"%s\\"' % fs.to_unix_path(inc) for inc in extra_include_dirs
-        ),
+        '"-DCFLAGS=%s"' % " ".join(cflags_parts),
         "-P",
         fs.to_unix_path(str(
             Path(FRAMEWORK_DIR) / "tools" / "cmake" / "linker_script_preprocessor.cmake"
@@ -2627,12 +2708,8 @@ def _get_python_deps():
         "cryptography": ">=46.0.7,<47.0.0" if not WINDOWS_ARM64 else "==46.0.3",
         "pyparsing": ">=3.1.0,<4",
         "idf-component-manager": "~=3.1.0",
-        "esp-idf-kconfig": "~=3.7.0"
+        "esp-idf-kconfig": "~=3.11.0"
     }
-
-    if IS_WINDOWS:
-        deps["windows-curses"] = ">=2.4.2"
-
     return deps
 
 
@@ -3293,10 +3370,42 @@ if ("arduino" in env.subst("$PIOFRAMEWORK")) and ("espidf" not in env.subst("$PI
         # filename the duplicate is renamed with a numeric suffix (_2, _3, …),
         # mirroring the rename logic used by esp32-arduino-lib-builder's
         # copy-libs.sh so the package stays consistent.
-        copy_idf_component_archives(
+        component_archives = copy_idf_component_archives(
             lib_src, lib_dst,
             build_script=str(Path(arduino_libs) / chip_variant / "pioarduino-build.py"),
         )
+        try:
+            with open(Path(arduino_libs) / chip_variant / "custom_component_libs.json", "w", encoding="utf-8") as fp:
+                json.dump(component_archives, fp, indent=2)
+        except OSError as e:
+            print(f"Warning: Failed to write custom_component_libs.json: {e}")
+
+        managed_root = (Path(PROJECT_DIR) / "managed_components").resolve()
+        component_includes = {}
+        if managed_root.is_dir():
+            for t_cfg in target_configs.values():
+                for cg in t_cfg.get("compileGroups", []):
+                    for inc in cg.get("includes", []):
+                        inc_path_str = inc.get("path", "")
+                        if not inc_path_str:
+                            continue
+                        try:
+                            resolved_inc = Path(inc_path_str).resolve()
+                            rel = resolved_inc.relative_to(managed_root)
+                        except (OSError, ValueError):
+                            continue
+                        if rel.parts:
+                            if len(rel.parts) >= 2 and rel.parts[1] in ("examples", "demos", "test", "tests", "docs"):
+                                continue
+                            comp_key = rel.parts[0]
+                            inc_list = component_includes.setdefault(comp_key, [])
+                            if str(resolved_inc) not in inc_list:
+                                inc_list.append(str(resolved_inc))
+        try:
+            with open(Path(arduino_libs) / chip_variant / "custom_component_includes.json", "w", encoding="utf-8") as fp:
+                json.dump(component_includes, fp, indent=2)
+        except OSError as e:
+            print(f"Warning: Failed to write custom_component_includes.json: {e}")
 
         _replace_copy(str(Path(env_build) / "memory.ld"), str(Path(ld_dst) / "memory.ld"))
         _replace_copy(str(Path(env_build) / "sections.ld"), str(Path(ld_dst) / "sections.ld"))
@@ -3358,10 +3467,13 @@ if ("arduino" in env.subst("$PIOFRAMEWORK")) and ("espidf" not in env.subst("$PI
                 print("*** Original Arduino \"idf_component.yml\" restored ***")
             except (FileNotFoundError, PermissionError, OSError):
                 print("*** Original Arduino \"idf_component.yml\" couldnt be restored ***")
-            # Restore original pioarduino-build.py
+            # Restore temporary patches (e.g. LTO, picolibc, component removal) on both success and failure,
+            # then re-apply persistent custom_component_add entries if configured.
             from component_manager import ComponentManager
             component_manager = ComponentManager(env)
             component_manager.restore_pioarduino_build_py()
+            if flag_custom_component_add:
+                component_manager.apply_custom_component_add()
 
         # The child `pio run` already performs the full Arduino build in a
         # fully configured environment. Stop here to avoid re-running binary
